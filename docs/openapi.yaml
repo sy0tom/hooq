@@ -1,0 +1,339 @@
+openapi: 3.1.0
+info:
+  title: hooq
+  version: 0.1.0
+  description: |
+    localhost で待ち受ける汎用の遅延コマンド実行サーバー。
+    同一 Queue 内は FIFO で直列に、異なる Queue 間は並列に実行する。
+    すべてのリクエストは Host ヘッダーが `127.0.0.1:<port>` または
+    `localhost:<port>` でなければ 403 `FORBIDDEN_HOST` になる。
+servers:
+  - url: http://127.0.0.1:8765
+security:
+  - bearerAuth: []
+paths:
+  /queue:
+    post:
+      operationId: enqueue
+      summary: メッセージを登録する
+      description: |
+        Queue への登録が完了した時点で 202 を返す。コマンドの実行完了は待たない。
+        検証は Host、認証、シャットダウン中、ボディのサイズ、入力、許可リスト、
+        上限の順に行い、最初に失敗した検証のエラーを返す。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EnqueueRequest"
+      responses:
+        "202":
+          description: 登録した
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EnqueueResponse"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Host ヘッダーが不正、またはコマンドが許可リストに一致しない
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                forbiddenHost:
+                  value:
+                    error:
+                      code: FORBIDDEN_HOST
+                      message: Host header is not allowed
+                commandNotAllowed:
+                  value:
+                    error:
+                      code: COMMAND_NOT_ALLOWED
+                      message: Command does not match the allowlist
+        "413":
+          description: ボディが `maxBodyBytes` を超えた
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          description: Queue の待機件数、または Queue 数が上限を超えた
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: シャットダウン中
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    get:
+      operationId: listQueues
+      summary: すべての Queue の状態を返す
+      responses:
+        "200":
+          description: 状態
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QueueStatusResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/ForbiddenHost"
+  /queue/{queueId}:
+    get:
+      operationId: getQueue
+      summary: 指定した Queue の状態を返す
+      description: |
+        Queue が存在しない場合も 200 を返し、`queues` は空配列とする。
+        `history` は指定した Queue の分だけに絞る。
+      parameters:
+        - name: queueId
+          in: path
+          required: true
+          schema:
+            $ref: "#/components/schemas/QueueId"
+      responses:
+        "200":
+          description: 状態
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QueueStatusResponse"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/ForbiddenHost"
+  /health:
+    get:
+      operationId: health
+      summary: ヘルスチェック
+      security: []
+      responses:
+        "200":
+          description: 稼働中
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [status]
+                properties:
+                  status:
+                    type: string
+                    const: ok
+        "403":
+          $ref: "#/components/responses/ForbiddenHost"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: 環境変数 `COMMAND_QUEUE_TOKEN` の値
+  responses:
+    InvalidRequest:
+      description: JSON が不正、必須項目がない、型や範囲が違う、Content-Type が違う
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Unauthorized:
+      description: トークンがない、または一致しない
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    ForbiddenHost:
+      description: Host ヘッダーが不正
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+  schemas:
+    QueueId:
+      type: string
+      pattern: "^[A-Za-z0-9._:-]{1,128}$"
+    MessageId:
+      type: string
+      format: uuid
+    EnqueueRequest:
+      type: object
+      additionalProperties: false
+      required: [queueId, command]
+      properties:
+        queueId:
+          $ref: "#/components/schemas/QueueId"
+        command:
+          type: string
+          minLength: 1
+          description: |
+            `/bin/sh -c` で実行するコマンド。UTF-8 で `maxCommandBytes`
+            (既定 4096)バイト以下。コマンド全体が許可リストのどれかに
+            一致しなければならない。
+        waitMs:
+          type: integer
+          minimum: 0
+          default: 0
+          description: |
+            Queue から取り出した後、実行するまでの待機時間。毎回待つ。
+            上限は `maxWaitMs`(既定 60000)。
+        timeoutMs:
+          type: integer
+          minimum: 1
+          description: |
+            実行時間のタイムアウト。待機時間は含めない。
+            省略時は `defaultTimeoutMs`(既定 10000)、
+            上限は `maxTimeoutMs`(既定 300000)。
+    EnqueueResponse:
+      type: object
+      additionalProperties: false
+      required: [messageId, queueId, position]
+      properties:
+        messageId:
+          $ref: "#/components/schemas/MessageId"
+        queueId:
+          $ref: "#/components/schemas/QueueId"
+        position:
+          type: integer
+          minimum: 1
+          description: 待機中のメッセージの中での 1 始まりの順番。実行中のメッセージは数えない
+    QueueStatusResponse:
+      type: object
+      additionalProperties: false
+      required: [queues, history]
+      properties:
+        queues:
+          type: array
+          items:
+            $ref: "#/components/schemas/QueueStatus"
+        history:
+          type: array
+          description: 直近の実行結果。新しい順。全体で最大 `historySize`(既定 50)件
+          items:
+            $ref: "#/components/schemas/HistoryEntry"
+    QueueStatus:
+      type: object
+      additionalProperties: false
+      required: [queueId, pendingCount, current]
+      properties:
+        queueId:
+          $ref: "#/components/schemas/QueueId"
+        pendingCount:
+          type: integer
+          minimum: 0
+          description: 待機中の件数。実行中のメッセージは含めない
+        current:
+          oneOf:
+            - $ref: "#/components/schemas/CurrentMessage"
+            - type: "null"
+    CurrentMessage:
+      type: object
+      additionalProperties: false
+      required: [messageId, command, phase, enqueuedAt, startedAt]
+      properties:
+        messageId:
+          $ref: "#/components/schemas/MessageId"
+        command:
+          type: string
+        phase:
+          type: string
+          enum: [waiting, running]
+          description: "`waiting` は待機時間中、`running` はコマンドの実行中"
+        enqueuedAt:
+          type: string
+          format: date-time
+        startedAt:
+          type: [string, "null"]
+          format: date-time
+          description: 実行開始時刻。`waiting` のときは null
+    HistoryEntry:
+      type: object
+      additionalProperties: false
+      required:
+        - messageId
+        - queueId
+        - command
+        - status
+        - exitCode
+        - signal
+        - enqueuedAt
+        - startedAt
+        - finishedAt
+        - durationMs
+        - stdout
+        - stderr
+        - stdoutTruncated
+        - stderrTruncated
+      properties:
+        messageId:
+          $ref: "#/components/schemas/MessageId"
+        queueId:
+          $ref: "#/components/schemas/QueueId"
+        command:
+          type: string
+        status:
+          type: string
+          enum: [succeeded, failed, timed_out, spawn_error]
+        exitCode:
+          type: [integer, "null"]
+          description: 終了コード。シグナルで終了した場合と spawn_error の場合は null
+        signal:
+          type: [string, "null"]
+          description: 終了させたシグナル名(例 SIGTERM)。なければ null
+        enqueuedAt:
+          type: string
+          format: date-time
+        startedAt:
+          type: string
+          format: date-time
+          description: 実行開始時刻(待機時間の後)
+        finishedAt:
+          type: string
+          format: date-time
+        durationMs:
+          type: integer
+          minimum: 0
+          description: 実行時間。待機時間は含めない
+        stdout:
+          type: string
+          description: 標準出力の末尾 `outputTailBytes`(既定 4096)バイト
+        stderr:
+          type: string
+          description: 標準エラー出力の末尾 `outputTailBytes`(既定 4096)バイト
+        stdoutTruncated:
+          type: boolean
+        stderrTruncated:
+          type: boolean
+    Error:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: object
+          additionalProperties: false
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              enum:
+                - INVALID_REQUEST
+                - UNAUTHORIZED
+                - FORBIDDEN_HOST
+                - COMMAND_NOT_ALLOWED
+                - PAYLOAD_TOO_LARGE
+                - QUEUE_FULL
+                - SHUTTING_DOWN
+                - NOT_FOUND
+                - METHOD_NOT_ALLOWED
+                - INTERNAL_ERROR
+            message:
+              type: string
